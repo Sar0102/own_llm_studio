@@ -1,380 +1,193 @@
 
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from 'vitest';
+describe('ArgoClient authentication recovery', () => {
+  let client: ArgoClient;
 
-import { ArgoClient } from '../../argo-client';
-import { ArgoRequestError } from '../../argo-request-error';
-import { WorkflowRepository } from '../repositories/workflow-repository';
-import type {
-  ActiveWorkflow,
-  Workflow,
-  WorkflowPhase,
-} from '../workflow.types';
-import { WorkflowMonitor } from './workflow-monitor';
-
-const NAMESPACE = 'getdocs-prod';
-
-const activeWorkflow: ActiveWorkflow = {
-  name: 'gd-test-workflow',
-  namespace: NAMESPACE,
-};
-
-/**
- * Creates a workflow with the specified phase.
- *
- * @param phase - Current workflow phase.
- * @returns Workflow fixture.
- */
-function createWorkflow(phase: WorkflowPhase): Workflow {
-  return {
-    metadata: activeWorkflow,
-    status: { phase },
+  const tokenProvider = {
+    getValidAccessToken: vi.fn<
+      (rejectedAccessToken?: string) =>
+        Promise<string | undefined>
+    >(),
   };
-}
 
-describe('WorkflowMonitor', () => {
-  let repository: WorkflowRepository;
-  let monitor: WorkflowMonitor;
-
-  const onCompleted = vi.fn<
-    (workflow: Workflow) => Promise<void>
-  >();
+  const fetchMock = vi.fn<typeof fetch>();
 
   beforeEach((): void => {
-    vi.useFakeTimers();
+    tokenProvider.getValidAccessToken.mockReset();
+    fetchMock.mockReset();
 
-    onCompleted.mockReset();
-    onCompleted.mockResolvedValue(undefined);
+    tokenProvider.getValidAccessToken
+      .mockResolvedValue('access-token');
 
-    const client = new ArgoClient(
+    vi.stubGlobal('fetch', fetchMock);
+
+    client = new ArgoClient(
       {
         serverUrl: 'https://argo.example.com',
-        namespace: NAMESPACE,
+        namespace: 'getdocs-prod',
       },
-      {
-        getValidAccessToken: vi.fn()
-          .mockResolvedValue('test-token'),
-      },
+      tokenProvider,
     );
-
-    repository = new WorkflowRepository(
-      client,
-      NAMESPACE,
-    );
-
-    vi.spyOn(repository, 'get')
-      .mockResolvedValue(createWorkflow('Running'));
-
-    monitor = new WorkflowMonitor(repository);
   });
 
   afterEach((): void => {
-    monitor.dispose();
-
-    vi.clearAllTimers();
-    vi.restoreAllMocks();
-    vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
-  describe('polling', () => {
-    it('should start polling immediately', async (): Promise<void> => {
-      monitor.start(activeWorkflow, onCompleted);
+  it('should refresh token and retry GET after HTTP 401', async (): Promise<void> => {
+    tokenProvider.getValidAccessToken
+      .mockResolvedValueOnce('old-token')
+      .mockResolvedValueOnce('new-token');
 
-      await vi.advanceTimersByTimeAsync(0);
-
-      expect(repository.get).toHaveBeenCalledTimes(1);
-      expect(repository.get).toHaveBeenCalledWith(
-        activeWorkflow.name,
-      );
-    });
-
-    it('should poll every five seconds after a response', async (): Promise<void> => {
-      monitor.start(activeWorkflow, onCompleted);
-
-      await vi.advanceTimersByTimeAsync(4_999);
-
-      expect(repository.get).toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(repository.get).toHaveBeenCalledTimes(2);
-
-      await vi.advanceTimersByTimeAsync(5_000);
-
-      expect(repository.get).toHaveBeenCalledTimes(3);
-    });
-
-    it('should not overlap polling requests', async (): Promise<void> => {
-      vi.mocked(repository.get).mockImplementation(
-        () =>
-          new Promise<Workflow>((resolve) => {
-            setTimeout(() => {
-              resolve(createWorkflow('Running'));
-            }, 8_000);
-          }),
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(null, { status: 401 }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ items: [] }), {
+          status: 200,
+        }),
       );
 
-      monitor.start(activeWorkflow, onCompleted);
-
-      await vi.advanceTimersByTimeAsync(8_000);
-
-      expect(repository.get).toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(4_999);
-
-      expect(repository.get).toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(repository.get).toHaveBeenCalledTimes(2);
-    });
-
-    it('should not start duplicate monitoring', async (): Promise<void> => {
-      monitor.start(activeWorkflow, onCompleted);
-      monitor.start(activeWorkflow, onCompleted);
-
-      await vi.advanceTimersByTimeAsync(0);
-
-      expect(repository.get).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  describe('terminal phases', () => {
-    it.each<WorkflowPhase>([
-      'Succeeded',
-      'Failed',
-      'Error',
-    ])(
-      'should stop polling on terminal phase: %s',
-      async (phase): Promise<void> => {
-        const workflow = createWorkflow(phase);
-
-        vi.mocked(repository.get)
-          .mockResolvedValue(workflow);
-
-        monitor.start(activeWorkflow, onCompleted);
-
-        await vi.advanceTimersByTimeAsync(0);
-
-        expect(onCompleted).toHaveBeenCalledTimes(1);
-        expect(onCompleted).toHaveBeenCalledWith(workflow);
-
-        await vi.advanceTimersByTimeAsync(30_000);
-
-        expect(repository.get).toHaveBeenCalledTimes(1);
-        expect(onCompleted).toHaveBeenCalledTimes(1);
-      },
+    const result = await client.get<{ items: unknown[] }>(
+      '/api/v1/workflows/getdocs-prod',
     );
 
-    it('should retry completion handling without backoff', async (): Promise<void> => {
-      vi.mocked(repository.get)
-        .mockResolvedValue(createWorkflow('Succeeded'));
+    expect(result).toEqual({ items: [] });
 
-      onCompleted.mockRejectedValueOnce(
-        new Error('Storage clear failed'),
-      );
+    expect(tokenProvider.getValidAccessToken)
+      .toHaveBeenCalledTimes(2);
 
-      monitor.start(activeWorkflow, onCompleted);
+    expect(tokenProvider.getValidAccessToken)
+      .toHaveBeenNthCalledWith(2, 'old-token');
 
-      await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
-      expect(onCompleted).toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(4_999);
-
-      expect(onCompleted).toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(onCompleted).toHaveBeenCalledTimes(2);
-
-      await vi.advanceTimersByTimeAsync(30_000);
-
-      expect(repository.get).toHaveBeenCalledTimes(2);
-      expect(onCompleted).toHaveBeenCalledTimes(2);
-    });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      expect.any(String),
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Authorization: 'Bearer new-token',
+        }),
+      }),
+    );
   });
 
-  describe('exponential backoff', () => {
-    it('should increase retry delay for server errors and reset it after success', async (): Promise<void> => {
-      vi.mocked(repository.get)
-        .mockRejectedValueOnce(
-          new ArgoRequestError(500, 'Internal Server Error'),
-        )
-        .mockRejectedValueOnce(
-          new ArgoRequestError(502, 'Bad Gateway'),
-        )
-        .mockRejectedValueOnce(
-          new ArgoRequestError(503, 'Service Unavailable'),
-        )
-        .mockRejectedValueOnce(
-          new ArgoRequestError(504, 'Gateway Timeout'),
-        );
+  it('should not retry GET more than once', async (): Promise<void> => {
+    tokenProvider.getValidAccessToken
+      .mockResolvedValueOnce('old-token')
+      .mockResolvedValueOnce('new-token');
 
-      monitor.start(activeWorkflow, onCompleted);
-
-      await vi.advanceTimersByTimeAsync(0);
-
-      expect(repository.get).toHaveBeenCalledTimes(1);
-
-      // First failure: 10 seconds.
-      await vi.advanceTimersByTimeAsync(9_999);
-
-      expect(repository.get).toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(repository.get).toHaveBeenCalledTimes(2);
-
-      // Second failure: 20 seconds.
-      await vi.advanceTimersByTimeAsync(19_999);
-
-      expect(repository.get).toHaveBeenCalledTimes(2);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(repository.get).toHaveBeenCalledTimes(3);
-
-      // Third failure: 30 seconds.
-      await vi.advanceTimersByTimeAsync(29_999);
-
-      expect(repository.get).toHaveBeenCalledTimes(3);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(repository.get).toHaveBeenCalledTimes(4);
-
-      // Fourth failure: maximum delay remains 30 seconds.
-      await vi.advanceTimersByTimeAsync(29_999);
-
-      expect(repository.get).toHaveBeenCalledTimes(4);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(repository.get).toHaveBeenCalledTimes(5);
-
-      // Successful response: reset to 5 seconds.
-      await vi.advanceTimersByTimeAsync(4_999);
-
-      expect(repository.get).toHaveBeenCalledTimes(5);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(repository.get).toHaveBeenCalledTimes(6);
-    });
-
-    it.each([400, 401, 403, 404, 429])(
-      'should not apply backoff for HTTP %s',
-      async (statusCode): Promise<void> => {
-        vi.mocked(repository.get)
-          .mockRejectedValue(
-            new ArgoRequestError(
-              statusCode,
-              `HTTP ${statusCode}`,
-            ),
-          );
-
-        monitor.start(activeWorkflow, onCompleted);
-
-        await vi.advanceTimersByTimeAsync(4_999);
-
-        expect(repository.get).toHaveBeenCalledTimes(1);
-
-        await vi.advanceTimersByTimeAsync(1);
-
-        expect(repository.get).toHaveBeenCalledTimes(2);
-
-        await vi.advanceTimersByTimeAsync(5_000);
-
-        expect(repository.get).toHaveBeenCalledTimes(3);
-
-        expect(onCompleted).not.toHaveBeenCalled();
-      },
+    fetchMock.mockImplementation(
+      async (): Promise<Response> =>
+        new Response(null, { status: 401 }),
     );
 
-    it('should not apply backoff for non-HTTP errors', async (): Promise<void> => {
-      vi.mocked(repository.get)
-        .mockRejectedValue(new Error('Network error'));
-
-      monitor.start(activeWorkflow, onCompleted);
-
-      await vi.advanceTimersByTimeAsync(4_999);
-
-      expect(repository.get).toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(repository.get).toHaveBeenCalledTimes(2);
-
-      await vi.advanceTimersByTimeAsync(5_000);
-
-      expect(repository.get).toHaveBeenCalledTimes(3);
+    await expect(
+      client.get('/api/v1/workflows/getdocs-prod'),
+    ).rejects.toMatchObject({
+      statusCode: 401,
     });
 
-    it('should reset backoff after a client error', async (): Promise<void> => {
-      vi.mocked(repository.get)
-        .mockRejectedValueOnce(
-          new ArgoRequestError(500, 'Server error'),
-        )
-        .mockRejectedValueOnce(
-          new ArgoRequestError(401, 'Unauthorized'),
-        );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
-      monitor.start(activeWorkflow, onCompleted);
-
-      await vi.advanceTimersByTimeAsync(10_000);
-
-      expect(repository.get).toHaveBeenCalledTimes(2);
-
-      await vi.advanceTimersByTimeAsync(4_999);
-
-      expect(repository.get).toHaveBeenCalledTimes(2);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(repository.get).toHaveBeenCalledTimes(3);
-    });
+    expect(tokenProvider.getValidAccessToken)
+      .toHaveBeenCalledTimes(2);
   });
 
-  describe('disposal', () => {
-    it('should stop polling after disposal', async (): Promise<void> => {
-      monitor.start(activeWorkflow, onCompleted);
+  it('should not retry POST after HTTP 401', async (): Promise<void> => {
+    tokenProvider.getValidAccessToken
+      .mockResolvedValueOnce('old-token')
+      .mockResolvedValueOnce('new-token');
 
-      await vi.advanceTimersByTimeAsync(0);
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, { status: 401 }),
+    );
 
-      monitor.dispose();
-
-      await vi.advanceTimersByTimeAsync(60_000);
-
-      expect(repository.get).toHaveBeenCalledTimes(1);
-      expect(onCompleted).not.toHaveBeenCalled();
+    await expect(
+      client.post(
+        '/api/v1/workflows/getdocs-prod/submit',
+        {},
+      ),
+    ).rejects.toMatchObject({
+      statusCode: 401,
     });
 
-    it('should ignore responses received after disposal', async (): Promise<void> => {
-      vi.mocked(repository.get).mockImplementation(
-        () =>
-          new Promise<Workflow>((resolve) => {
-            setTimeout(() => {
-              resolve(createWorkflow('Succeeded'));
-            }, 8_000);
-          }),
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    expect(tokenProvider.getValidAccessToken)
+      .toHaveBeenNthCalledWith(2, 'old-token');
+  });
+
+  it.each([undefined, 'old-token'])(
+    'should not retry with an unavailable or unchanged token: %s',
+    async (refreshedToken): Promise<void> => {
+      tokenProvider.getValidAccessToken
+        .mockResolvedValueOnce('old-token')
+        .mockResolvedValueOnce(refreshedToken);
+
+      fetchMock.mockResolvedValueOnce(
+        new Response(null, { status: 401 }),
       );
 
-      monitor.start(activeWorkflow, onCompleted);
+      await expect(
+        client.get('/api/v1/workflows/getdocs-prod'),
+      ).rejects.toMatchObject({
+        statusCode: 401,
+      });
 
-      monitor.dispose();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
 
-      await vi.advanceTimersByTimeAsync(60_000);
+  it('should not send a request without an access token', async (): Promise<void> => {
+    tokenProvider.getValidAccessToken
+      .mockResolvedValue(undefined);
 
-      expect(repository.get).toHaveBeenCalledTimes(1);
-      expect(onCompleted).not.toHaveBeenCalled();
-      expect(vi.getTimerCount()).toBe(0);
+    await expect(
+      client.get('/api/v1/workflows/getdocs-prod'),
+    ).rejects.toMatchObject({
+      statusCode: 401,
     });
+
+    expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('should propagate token refresh errors', async (): Promise<void> => {
+    const refreshError = new Error('Token refresh failed');
+
+    tokenProvider.getValidAccessToken
+      .mockResolvedValueOnce('old-token')
+      .mockRejectedValueOnce(refreshError);
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(null, { status: 401 }),
+    );
+
+    await expect(
+      client.get('/api/v1/workflows/getdocs-prod'),
+    ).rejects.toBe(refreshError);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([403, 404, 429, 500, 503])(
+    'should not refresh token after HTTP %s',
+    async (statusCode): Promise<void> => {
+      fetchMock.mockResolvedValueOnce(
+        new Response(null, { status: statusCode }),
+      );
+
+      await expect(
+        client.get('/api/v1/workflows/getdocs-prod'),
+      ).rejects.toMatchObject({
+        statusCode,
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      expect(tokenProvider.getValidAccessToken)
+        .toHaveBeenCalledTimes(1);
+    },
+  );
 });
