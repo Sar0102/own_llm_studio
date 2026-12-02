@@ -1,264 +1,171 @@
 
+import { randomUUID } from 'node:crypto';
+
+import { getLogger } from '../../../utils/logger';
+import { ArgoRequestError } from '../../argo-request-error';
+import type { WorkflowRepository } from '../repositories/workflow-repository';
+import type { WorkflowExecutionGuard } from '../workflow-execution-guard';
+import type { WorkflowExecutionStorage } from '../workflow-execution-storage';
 import type {
-    MystParsedDirective,
-} from "../validation/myst-directive-types";
-import type {
-    MystLocatedDirective,
-    MystLocatedOption,
-    MystSourceRange,
-} from "./myst-parser-types";
+  ActiveWorkflow,
+  Workflow,
+} from '../workflow.types';
+import type { WorkflowMonitor } from './workflow-monitor';
 
-const DIRECTIVE_START =
-    /^[ \t]{0,3}(`{3,}|~{3,}|:{3,})[ \t]*\{([\w-]+)\}(?:[ \t]+(.*))?[ \t]*$/;
+const logger = getLogger('argo:workflow-service');
 
-const CODE_FENCE_START =
-    /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
+export class WorkflowService {
+  /**
+   * Creates a workflow service.
+   *
+   * @param repository - Workflow repository.
+   * @param guard - Workflow execution guard.
+   * @param storage - Active workflow storage.
+   * @param namespace - Argo namespace.
+   * @param monitor - Workflow status monitor.
+   */
+  constructor(
+    private readonly repository: WorkflowRepository,
+    private readonly guard: WorkflowExecutionGuard,
+    private readonly storage: WorkflowExecutionStorage,
+    private readonly namespace: string,
+    private readonly monitor: WorkflowMonitor,
+  ) {}
 
-const FENCE_END =
-    /^[ \t]{0,3}(`{3,}|~{3,}|:{3,})[ \t]*$/;
-
-const OPTION_PATTERN =
-    /^[ \t]*:([\w-]+):(?:[ \t]*(.*))?$/;
-
-interface OpenDirective {
-    readonly name: string;
-    readonly argument: string;
-    readonly argumentRange: MystSourceRange;
-    readonly startLine: number;
-    readonly resultIndex: number;
-    readonly options: MystLocatedOption[];
-    optionsOpen: boolean;
-}
-
-interface OpenFence {
-    readonly marker: string;
-    readonly directive?: OpenDirective;
-}
-
-/**
- * Parses MyST directives while respecting nested fenced blocks.
- */
-export class MystDirectiveParser {
-    /**
-     * Parses directives without source locations.
-     *
-     * @param content Markdown content.
-     * @returns Parsed directives.
-     */
-    public parse(content: string): MystParsedDirective[] {
-        return this.parseWithLocations(content).map(
-            ({ name, argument, options }) => ({
-                name,
-                argument,
-                options: options.map(({ name, value }) => ({
-                    name,
-                    value,
-                })),
-            }),
-        );
+  /**
+   * Starts a workflow and initiates status monitoring.
+   *
+   * @param templateName - Selected workflow template name.
+   * @param parameters - Validated workflow parameters.
+   * @returns Created workflow.
+   * @throws Error when execution is locked or submission fails.
+   */
+  async run(
+    templateName: string,
+    parameters: Readonly<Record<string, string>>,
+  ): Promise<Workflow> {
+    if (this.storage.get() || !this.guard.tryAcquire()) {
+      throw new Error('Another workflow is already active');
     }
 
-    /**
-     * Parses directives and their source locations.
-     *
-     * @param content Markdown content.
-     * @returns Located directives in source order.
-     */
-    public parseWithLocations(
-        content: string,
-    ): MystLocatedDirective[] {
-        const lines = content.split(/\r?\n/);
-        const stack: OpenFence[] = [];
-        const results: Array<MystLocatedDirective | undefined> = [];
+    const activeWorkflow: ActiveWorkflow = {
+      name: `gd-${randomUUID()}`,
+      namespace: this.namespace,
+    };
 
-        for (let index = 0; index < lines.length; index++) {
-            const line = lines[index];
-            const current = stack[stack.length - 1];
+    try {
+      await this.storage.save(activeWorkflow);
+    } catch (error: unknown) {
+      this.guard.release();
 
-            const closing = FENCE_END.exec(line);
+      throw error;
+    }
 
-            if (
-                current &&
-                closing &&
-                this.matchesClosingFence(
-                    current.marker,
-                    closing[1],
-                )
-            ) {
-                stack.pop();
+    let shouldMonitor = true;
 
-                if (current.directive) {
-                    const directive = current.directive;
+    try {
+      return await this.repository.submit(
+        templateName,
+        parameters,
+        activeWorkflow.name,
+      );
+    } catch (error: unknown) {
+      if (this.isSubmissionRejected(error)) {
+        shouldMonitor = false;
 
-                    results[directive.resultIndex] = {
-                        name: directive.name,
-                        argument: directive.argument,
-                        argumentRange: directive.argumentRange,
-                        options: directive.options,
-                        range: this.createRange(
-                            directive.startLine,
-                            0,
-                            index,
-                            line.length,
-                        ),
-                    };
-                }
+        await this.storage.clear();
+        this.guard.release();
+      }
 
-                continue;
-            }
-
-            // Content inside ordinary code fences is not MyST.
-            if (current && !current.directive) {
-                continue;
-            }
-
-            const directiveMatch = DIRECTIVE_START.exec(line);
-
-            if (directiveMatch) {
-                if (current?.directive) {
-                    current.directive.optionsOpen = false;
-                }
-
-                const marker = directiveMatch[1];
-                const argument = (directiveMatch[3] ?? "").trim();
-
-                const argumentStart = argument
-                    ? line.indexOf(
-                        argument,
-                        line.indexOf("}") + 1,
-                    )
-                    : line.length;
-
-                const directive: OpenDirective = {
-                    name: directiveMatch[2],
-                    argument,
-                    argumentRange: this.createRange(
-                        index,
-                        argumentStart,
-                        index,
-                        argumentStart + argument.length,
-                    ),
-                    startLine: index,
-                    resultIndex: results.length,
-                    options: [],
-                    optionsOpen: true,
-                };
-
-                results.push(undefined);
-
-                stack.push({
-                    marker,
-                    directive,
-                });
-
-                continue;
-            }
-
-            const codeMatch = CODE_FENCE_START.exec(line);
-
-            if (codeMatch) {
-                if (current?.directive) {
-                    current.directive.optionsOpen = false;
-                }
-
-                stack.push({
-                    marker: codeMatch[1],
-                });
-
-                continue;
-            }
-
-            if (current?.directive && current.directive.optionsOpen) {
-                this.collectOption(
-                    current.directive,
-                    line,
-                    index,
-                );
-            }
+      throw error;
+    } finally {
+      if (shouldMonitor) {
+        try {
+          this.startMonitoring(activeWorkflow);
+        } catch {
+          logger.error('Failed to start workflow monitoring', {
+            workflowName: activeWorkflow.name,
+          });
         }
+      }
+    }
+  }
 
-        return results.filter(
-            (item): item is MystLocatedDirective =>
-                item !== undefined,
-        );
+  /**
+   * Restores monitoring of a previously active workflow.
+   *
+   * @returns Nothing.
+   * @throws Error when monitoring cannot be restored.
+   */
+  restore(): void {
+    const workflow = this.storage.get();
+
+    if (!workflow) {
+      return;
     }
 
-    /**
-     * Checks whether a fence closes the current block.
-     *
-     * @param opening Opening marker.
-     * @param closing Candidate closing marker.
-     * @returns Whether the markers match.
-     */
-    private matchesClosingFence(
-        opening: string,
-        closing: string,
-    ): boolean {
-        return (
-            opening[0] === closing[0] &&
-            closing.length >= opening.length
-        );
+    if (workflow.namespace !== this.namespace) {
+      throw new Error('Stored workflow namespace mismatch');
     }
 
-    /**
-     * Collects options from the beginning of a directive body.
-     *
-     * @param directive Open directive.
-     * @param line Current line.
-     * @param lineIndex Current line index.
-     */
-    private collectOption(
-        directive: OpenDirective,
-        line: string,
-        lineIndex: number,
-    ): void {
-        if (!line.trim() && directive.options.length === 0) {
-            return;
-        }
-
-        const match = OPTION_PATTERN.exec(line);
-
-        if (!match) {
-            directive.optionsOpen = false;
-            return;
-        }
-
-        directive.options.push({
-            name: match[1],
-            value: (match[2] ?? "").trim(),
-            range: this.createRange(
-                lineIndex,
-                0,
-                lineIndex,
-                line.length,
-            ),
-        });
+    if (!this.guard.tryAcquire()) {
+      return;
     }
 
-    /**
-     * Creates a zero-based source range.
-     *
-     * @param startLine Starting line.
-     * @param startCharacter Starting character.
-     * @param endLine Ending line.
-     * @param endCharacter Ending character.
-     * @returns Source range.
-     */
-    private createRange(
-        startLine: number,
-        startCharacter: number,
-        endLine: number,
-        endCharacter: number,
-    ): MystSourceRange {
-        return {
-            start: {
-                line: startLine,
-                character: startCharacter,
-            },
-            end: {
-                line: endLine,
-                character: endCharacter,
-            },
-        };
+    try {
+      this.startMonitoring(workflow);
+    } catch (error: unknown) {
+      this.guard.release();
+
+      throw error;
     }
+  }
+
+  /**
+   * Checks whether a workflow execution is active.
+   *
+   * @returns True when workflow execution is blocked.
+   */
+  isRunning(): boolean {
+    return (
+      this.guard.isLocked() ||
+      this.storage.get() !== undefined
+    );
+  }
+
+  /**
+   * Starts monitoring the active workflow.
+   *
+   * @param workflow - Active workflow metadata.
+   * @returns Nothing.
+   */
+  private startMonitoring(
+    workflow: ActiveWorkflow,
+  ): void {
+    this.monitor.start(
+      workflow,
+      async (): Promise<void> => {
+        await this.storage.clear();
+        this.guard.release();
+      },
+    );
+  }
+
+  /**
+   * Checks whether workflow submission was explicitly rejected.
+   *
+   * @param error - Workflow submission error.
+   * @returns True when submission was explicitly rejected.
+   */
+  private isSubmissionRejected(
+    error: unknown,
+  ): boolean {
+    return (
+      error instanceof ArgoRequestError &&
+      (
+        error.statusCode === 401 ||
+        error.statusCode === 403
+      )
+    );
+  }
 }
