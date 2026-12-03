@@ -8,58 +8,92 @@ import {
   vi,
 } from 'vitest';
 
+import type { Memento } from 'vscode';
+
 import { ArgoClient } from '../../argo-client';
 import { ArgoRequestError } from '../../argo-request-error';
 import { WorkflowRepository } from '../repositories/workflow-repository';
+import { WorkflowExecutionGuard } from '../workflow-execution-guard';
+import { WorkflowExecutionStorage } from '../workflow-execution-storage';
 import type {
   ActiveWorkflow,
   Workflow,
-  WorkflowPhase,
 } from '../workflow.types';
 import { WorkflowMonitor } from './workflow-monitor';
+import { WorkflowService } from './workflow-service';
 
 const NAMESPACE = 'getdocs-prod';
+const TEMPLATE_NAME = 'build-doc';
 
-const ACTIVE_WORKFLOW: ActiveWorkflow = {
-  name: 'gd-test-workflow',
+const PARAMETERS: Readonly<Record<string, string>> = {
+  branch: 'main',
+};
+
+const EXISTING_WORKFLOW: ActiveWorkflow = {
+  name: 'gd-existing-workflow',
   namespace: NAMESPACE,
 };
 
 /**
- * Creates a workflow with the specified phase.
+ * Creates an in-memory implementation of VS Code Memento.
  *
- * @param phase - Current workflow phase.
- * @returns Workflow fixture.
+ * @returns In-memory storage.
  */
-function createWorkflow(
-  phase: WorkflowPhase,
-): Workflow {
+function createMemento(): Memento {
+  const values = new Map<string, unknown>();
+
+  function get<T>(key: string): T | undefined;
+  function get<T>(key: string, defaultValue: T): T;
+
+  /**
+   * Retrieves a stored value.
+   *
+   * @param key - Storage key.
+   * @param defaultValue - Optional fallback value.
+   * @returns Stored or default value.
+   */
+  function get<T>(
+    key: string,
+    defaultValue?: T,
+  ): T | undefined {
+    return values.has(key)
+      ? (values.get(key) as T)
+      : defaultValue;
+  }
+
   return {
-    metadata: ACTIVE_WORKFLOW,
-    status: { phase },
+    get,
+
+    keys: (): readonly string[] => [
+      ...values.keys(),
+    ],
+
+    update: async (
+      key: string,
+      value: unknown,
+    ): Promise<void> => {
+      if (value === undefined) {
+        values.delete(key);
+      } else {
+        values.set(key, value);
+      }
+    },
   };
 }
 
-describe('WorkflowMonitor', () => {
+describe('WorkflowService', () => {
   let repository: WorkflowRepository;
+  let guard: WorkflowExecutionGuard;
+  let storage: WorkflowExecutionStorage;
   let monitor: WorkflowMonitor;
+  let service: WorkflowService;
 
-  const onCompleted = vi.fn<
-    (workflow: Workflow) => Promise<void>
-  >();
-
-  const onError = vi.fn<
-    (error: Error) => Promise<void>
+  const notifyError = vi.fn<
+    (message: string) => void
   >();
 
   beforeEach((): void => {
-    vi.useFakeTimers();
-
-    onCompleted.mockReset();
-    onCompleted.mockResolvedValue(undefined);
-
-    onError.mockReset();
-    onError.mockResolvedValue(undefined);
+    notifyError.mockReset();
 
     const client = new ArgoClient(
       {
@@ -77,542 +111,633 @@ describe('WorkflowMonitor', () => {
       NAMESPACE,
     );
 
-    vi.spyOn(repository, 'get')
-      .mockResolvedValue(createWorkflow('Running'));
+    guard = new WorkflowExecutionGuard();
+
+    storage = new WorkflowExecutionStorage(
+      createMemento(),
+    );
 
     monitor = new WorkflowMonitor(repository);
+
+    vi.spyOn(repository, 'submit')
+      .mockImplementation(
+        async (
+          _templateName,
+          _parameters,
+          workflowName,
+        ): Promise<Workflow> => ({
+          metadata: {
+            name: workflowName,
+            namespace: NAMESPACE,
+          },
+          status: {
+            phase: 'Pending',
+          },
+        }),
+      );
+
+    vi.spyOn(monitor, 'start')
+      .mockImplementation((): void => undefined);
+
+    service = new WorkflowService(
+      repository,
+      guard,
+      storage,
+      NAMESPACE,
+      monitor,
+      notifyError,
+    );
   });
 
   afterEach((): void => {
     monitor.dispose();
 
-    vi.clearAllTimers();
     vi.restoreAllMocks();
-    vi.useRealTimers();
   });
 
   /**
-   * Starts monitoring with the default handlers.
+   * Returns the arguments of the first monitoring invocation.
+   *
+   * @returns Active workflow and monitoring callbacks.
+   * @throws Error when monitoring has not started.
+   */
+  function getMonitoringCall(): Parameters<
+    WorkflowMonitor['start']
+  > {
+    const call =
+      vi.mocked(monitor.start).mock.calls[0];
+
+    if (!call) {
+      throw new Error('Monitor has not started');
+    }
+
+    return call;
+  }
+
+  /**
+   * Verifies that execution state is released.
    *
    * @returns Nothing.
    */
-  function startMonitoring(): void {
-    monitor.start(
-      ACTIVE_WORKFLOW,
-      onCompleted,
-      onError,
-    );
+  function expectReleased(): void {
+    expect(storage.get()).toBeUndefined();
+    expect(guard.isLocked()).toBe(false);
+    expect(service.isRunning()).toBe(false);
   }
 
   /**
-   * Verifies exponential backoff and retry exhaustion.
+   * Verifies that execution state remains active.
    *
-   * @param error - Expected monitoring error.
-   * @returns Promise resolved after assertions.
+   * @returns Nothing.
    */
-  async function expectRetryExhaustion(
-    error: Error,
-  ): Promise<void> {
-    startMonitoring();
-
-    await vi.advanceTimersByTimeAsync(0);
-
-    expect(repository.get)
-      .toHaveBeenCalledTimes(1);
-
-    expect(onError).not.toHaveBeenCalled();
-
-    // First retry after 10 seconds.
-    await vi.advanceTimersByTimeAsync(9_999);
-
-    expect(repository.get)
-      .toHaveBeenCalledTimes(1);
-
-    await vi.advanceTimersByTimeAsync(1);
-
-    expect(repository.get)
-      .toHaveBeenCalledTimes(2);
-
-    expect(onError).not.toHaveBeenCalled();
-
-    // Second retry after 20 seconds.
-    await vi.advanceTimersByTimeAsync(19_999);
-
-    expect(repository.get)
-      .toHaveBeenCalledTimes(2);
-
-    await vi.advanceTimersByTimeAsync(1);
-
-    expect(repository.get)
-      .toHaveBeenCalledTimes(3);
-
-    expect(onError).toHaveBeenCalledTimes(1);
-    expect(onError).toHaveBeenCalledWith(error);
-
-    expect(onCompleted).not.toHaveBeenCalled();
-
-    // Monitoring must not continue.
-    await vi.advanceTimersByTimeAsync(60_000);
-
-    expect(repository.get)
-      .toHaveBeenCalledTimes(3);
-
-    expect(onError).toHaveBeenCalledTimes(1);
-    expect(vi.getTimerCount()).toBe(0);
+  function expectLocked(): void {
+    expect(storage.get()).toBeDefined();
+    expect(guard.isLocked()).toBe(true);
+    expect(service.isRunning()).toBe(true);
   }
 
-  describe('polling', () => {
-    it('should start polling immediately', async (): Promise<void> => {
-      startMonitoring();
+  describe('run', () => {
+    it('should submit a workflow and start monitoring', async (): Promise<void> => {
+      const workflow = await service.run(
+        TEMPLATE_NAME,
+        PARAMETERS,
+      );
 
-      await vi.advanceTimersByTimeAsync(0);
+      expect(storage.get()).toEqual({
+        name: expect.stringMatching(/^gd-/),
+        namespace: NAMESPACE,
+      });
 
-      expect(repository.get)
-        .toHaveBeenCalledTimes(1);
+      expect(workflow.metadata).toEqual(
+        storage.get(),
+      );
 
-      expect(repository.get)
+      expect(repository.submit)
         .toHaveBeenCalledWith(
-          ACTIVE_WORKFLOW.name,
-        );
-    });
-
-    it('should poll every five seconds after a response', async (): Promise<void> => {
-      startMonitoring();
-
-      await vi.advanceTimersByTimeAsync(4_999);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(2);
-
-      await vi.advanceTimersByTimeAsync(5_000);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(3);
-    });
-
-    it('should not overlap polling requests', async (): Promise<void> => {
-      vi.mocked(repository.get)
-        .mockImplementation(
-          () =>
-            new Promise<Workflow>((resolve) => {
-              setTimeout((): void => {
-                resolve(
-                  createWorkflow('Running'),
-                );
-              }, 8_000);
-            }),
+          TEMPLATE_NAME,
+          PARAMETERS,
+          workflow.metadata.name,
         );
 
-      startMonitoring();
-
-      await vi.advanceTimersByTimeAsync(8_000);
-
-      expect(repository.get)
+      expect(monitor.start)
         .toHaveBeenCalledTimes(1);
 
-      await vi.advanceTimersByTimeAsync(4_999);
+      expect(monitor.start)
+        .toHaveBeenCalledWith(
+          storage.get(),
+          expect.any(Function),
+          expect.any(Function),
+        );
 
-      expect(repository.get)
-        .toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(2);
+      expectLocked();
     });
 
-    it('should not start duplicate monitoring', async (): Promise<void> => {
-      startMonitoring();
-      startMonitoring();
+    it('should persist active workflow before submission', async (): Promise<void> => {
+      vi.mocked(repository.submit)
+        .mockImplementationOnce(
+          async (
+            _templateName,
+            _parameters,
+            workflowName,
+          ): Promise<Workflow> => {
+            expect(storage.get()).toEqual({
+              name: workflowName,
+              namespace: NAMESPACE,
+            });
 
-      await vi.advanceTimersByTimeAsync(0);
+            expect(monitor.start)
+              .not.toHaveBeenCalled();
 
-      expect(repository.get)
-        .toHaveBeenCalledTimes(1);
-    });
-
-    it('should reject monitoring of another workflow', (): void => {
-      startMonitoring();
-
-      expect(() => {
-        monitor.start(
-          {
-            name: 'gd-another-workflow',
-            namespace: NAMESPACE,
+            return {
+              metadata: {
+                name: workflowName,
+                namespace: NAMESPACE,
+              },
+            };
           },
-          onCompleted,
-          onError,
         );
-      }).toThrow(
-        'Another workflow is being monitored',
+
+      await service.run(
+        TEMPLATE_NAME,
+        PARAMETERS,
       );
     });
-  });
 
-  describe('terminal phases', () => {
-    it.each([
-      'Succeeded',
-      'Failed',
-      'Error',
-    ] as const)(
-      'should stop monitoring on terminal phase: %s',
-      async (phase): Promise<void> => {
-        const workflow = createWorkflow(phase);
+    it('should reject execution when a workflow is stored', async (): Promise<void> => {
+      await storage.save(EXISTING_WORKFLOW);
 
-        vi.mocked(repository.get)
-          .mockResolvedValue(workflow);
-
-        startMonitoring();
-
-        await vi.advanceTimersByTimeAsync(0);
-
-        expect(onCompleted)
-          .toHaveBeenCalledTimes(1);
-
-        expect(onCompleted)
-          .toHaveBeenCalledWith(workflow);
-
-        expect(onError)
-          .not.toHaveBeenCalled();
-
-        await vi.advanceTimersByTimeAsync(60_000);
-
-        expect(repository.get)
-          .toHaveBeenCalledTimes(1);
-
-        expect(vi.getTimerCount()).toBe(0);
-      },
-    );
-
-    it('should retry completion handling when cleanup fails', async (): Promise<void> => {
-      vi.mocked(repository.get)
-        .mockResolvedValue(
-          createWorkflow('Succeeded'),
-        );
-
-      onCompleted.mockRejectedValueOnce(
-        new Error('Storage clear failed'),
+      await expect(
+        service.run(TEMPLATE_NAME, PARAMETERS),
+      ).rejects.toThrow(
+        'Another workflow is already active',
       );
 
-      startMonitoring();
-
-      await vi.advanceTimersByTimeAsync(0);
-
-      expect(onCompleted)
-        .toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(4_999);
-
-      expect(onCompleted)
-        .toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(onCompleted)
-        .toHaveBeenCalledTimes(2);
-
-      expect(onError)
+      expect(repository.submit)
         .not.toHaveBeenCalled();
 
-      await vi.advanceTimersByTimeAsync(60_000);
+      expect(monitor.start)
+        .not.toHaveBeenCalled();
+    });
 
-      expect(repository.get)
-        .toHaveBeenCalledTimes(2);
+    it('should reject execution when the guard is locked', async (): Promise<void> => {
+      guard.tryAcquire();
 
-      expect(vi.getTimerCount()).toBe(0);
+      await expect(
+        service.run(TEMPLATE_NAME, PARAMETERS),
+      ).rejects.toThrow(
+        'Another workflow is already active',
+      );
+
+      expect(repository.submit)
+        .not.toHaveBeenCalled();
+
+      expect(storage.get()).toBeUndefined();
+    });
+
+    it('should allow only one concurrent submission', async (): Promise<void> => {
+      const results = await Promise.allSettled([
+        service.run(TEMPLATE_NAME, PARAMETERS),
+        service.run(TEMPLATE_NAME, PARAMETERS),
+      ]);
+
+      const fulfilled = results.filter(
+        (result) => result.status === 'fulfilled',
+      );
+
+      const rejected = results.filter(
+        (result) => result.status === 'rejected',
+      );
+
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+
+      expect(repository.submit)
+        .toHaveBeenCalledTimes(1);
+
+      expect(monitor.start)
+        .toHaveBeenCalledTimes(1);
+    });
+
+    it('should release guard when storage save fails', async (): Promise<void> => {
+      vi.spyOn(storage, 'save')
+        .mockRejectedValueOnce(
+          new Error('Storage save failed'),
+        );
+
+      await expect(
+        service.run(TEMPLATE_NAME, PARAMETERS),
+      ).rejects.toThrow('Storage save failed');
+
+      expectReleased();
+
+      expect(repository.submit)
+        .not.toHaveBeenCalled();
+
+      expect(monitor.start)
+        .not.toHaveBeenCalled();
+    });
+
+    it('should preserve execution when monitoring fails to start', async (): Promise<void> => {
+      vi.mocked(monitor.start)
+        .mockImplementationOnce((): never => {
+          throw new Error('Monitor start failed');
+        });
+
+      const workflow = await service.run(
+        TEMPLATE_NAME,
+        PARAMETERS,
+      );
+
+      expect(storage.get()).toEqual(
+        workflow.metadata,
+      );
+
+      expectLocked();
     });
   });
 
-  describe('exponential backoff', () => {
+  describe('submission error handling', () => {
     it.each([
       400,
       401,
       403,
-      404,
-      409,
       422,
       428,
-      429,
-      500,
-      502,
-      503,
-      504,
     ])(
-      'should apply backoff and stop after three HTTP %s errors',
+      'should release execution after HTTP %s submission rejection',
       async (statusCode): Promise<void> => {
         const error = new ArgoRequestError(
           statusCode,
           `HTTP ${statusCode}`,
         );
 
-        vi.mocked(repository.get)
-          .mockRejectedValue(error);
+        vi.mocked(repository.submit)
+          .mockRejectedValueOnce(error);
 
-        await expectRetryExhaustion(error);
+        const clearMock = vi.spyOn(
+          storage,
+          'clear',
+        );
+
+        await expect(
+          service.run(TEMPLATE_NAME, PARAMETERS),
+        ).rejects.toBe(error);
+
+        expect(clearMock)
+          .toHaveBeenCalledTimes(1);
+
+        expectReleased();
+
+        expect(monitor.start)
+          .not.toHaveBeenCalled();
       },
     );
 
     it.each([
-      new Error('Network error'),
-      new Error('Request timeout'),
+      409,
+      500,
+      502,
+      503,
+      504,
     ])(
-      'should apply backoff to non-HTTP errors: %s',
-      async (error): Promise<void> => {
-        vi.mocked(repository.get)
-          .mockRejectedValue(error);
+      'should preserve execution after ambiguous HTTP %s submission error',
+      async (statusCode): Promise<void> => {
+        const error = new ArgoRequestError(
+          statusCode,
+          `HTTP ${statusCode}`,
+        );
 
-        await expectRetryExhaustion(error);
+        vi.mocked(repository.submit)
+          .mockRejectedValueOnce(error);
+
+        const clearMock = vi.spyOn(
+          storage,
+          'clear',
+        );
+
+        await expect(
+          service.run(TEMPLATE_NAME, PARAMETERS),
+        ).rejects.toBe(error);
+
+        expect(clearMock)
+          .not.toHaveBeenCalled();
+
+        expectLocked();
+
+        expect(monitor.start)
+          .toHaveBeenCalledTimes(1);
+
+        expect(monitor.start)
+          .toHaveBeenCalledWith(
+            storage.get(),
+            expect.any(Function),
+            expect.any(Function),
+          );
       },
     );
 
-    it('should count different consecutive errors together', async (): Promise<void> => {
-      const lastError = new Error('Network error');
+    it('should preserve execution after a network submission error', async (): Promise<void> => {
+      const error = new Error('Network error');
 
-      vi.mocked(repository.get)
+      vi.mocked(repository.submit)
+        .mockRejectedValueOnce(error);
+
+      await expect(
+        service.run(TEMPLATE_NAME, PARAMETERS),
+      ).rejects.toBe(error);
+
+      expectLocked();
+
+      expect(monitor.start)
+        .toHaveBeenCalledTimes(1);
+    });
+
+    it('should preserve execution when rejection cleanup fails', async (): Promise<void> => {
+      vi.mocked(repository.submit)
         .mockRejectedValueOnce(
           new ArgoRequestError(
             401,
             'Unauthorized',
           ),
-        )
+        );
+
+      vi.spyOn(storage, 'clear')
         .mockRejectedValueOnce(
-          new ArgoRequestError(
-            503,
-            'Service Unavailable',
-          ),
-        )
-        .mockRejectedValueOnce(lastError);
+          new Error('Storage clear failed'),
+        );
 
-      await expectRetryExhaustion(lastError);
+      await expect(
+        service.run(TEMPLATE_NAME, PARAMETERS),
+      ).rejects.toThrow('Storage clear failed');
+
+      expectLocked();
+
+      expect(monitor.start)
+        .not.toHaveBeenCalled();
+    });
+  });
+
+  describe('restore', () => {
+    it('should not restore without a stored workflow', (): void => {
+      service.restore();
+
+      expectReleased();
+
+      expect(monitor.start)
+        .not.toHaveBeenCalled();
     });
 
-    it('should reset backoff and failed attempts after success', async (): Promise<void> => {
-      const error = new Error('Network error');
+    it('should restore monitoring for a stored workflow', async (): Promise<void> => {
+      await storage.save(EXISTING_WORKFLOW);
 
-      vi.mocked(repository.get)
-        .mockRejectedValueOnce(error)
-        .mockRejectedValueOnce(error)
-        .mockResolvedValueOnce(
-          createWorkflow('Running'),
-        )
-        .mockRejectedValueOnce(error)
-        .mockRejectedValueOnce(error)
-        .mockRejectedValueOnce(error);
+      service.restore();
 
-      startMonitoring();
+      expectLocked();
 
-      // Two failures followed by success.
-      await vi.advanceTimersByTimeAsync(30_000);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(3);
-
-      expect(onError)
-        .not.toHaveBeenCalled();
-
-      // Polling interval must be reset to 5 seconds.
-      await vi.advanceTimersByTimeAsync(4_999);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(3);
-
-      await vi.advanceTimersByTimeAsync(1);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(4);
-
-      expect(onError)
-        .not.toHaveBeenCalled();
-
-      // First retry after the new failure.
-      await vi.advanceTimersByTimeAsync(10_000);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(5);
-
-      expect(onError)
-        .not.toHaveBeenCalled();
-
-      // Third consecutive failure.
-      await vi.advanceTimersByTimeAsync(20_000);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(6);
-
-      expect(onError)
-        .toHaveBeenCalledTimes(1);
-
-      expect(onError)
-        .toHaveBeenCalledWith(error);
-
-      expect(vi.getTimerCount()).toBe(0);
-    });
-
-    it('should normalize unknown errors', async (): Promise<void> => {
-      vi.mocked(repository.get)
-        .mockRejectedValue('Unexpected failure');
-
-      startMonitoring();
-
-      await vi.advanceTimersByTimeAsync(30_000);
-
-      expect(onError)
-        .toHaveBeenCalledTimes(1);
-
-      expect(onError)
+      expect(monitor.start)
         .toHaveBeenCalledWith(
-          new Error(
-            'Unknown workflow monitoring error',
-          ),
+          EXISTING_WORKFLOW,
+          expect.any(Function),
+          expect.any(Function),
         );
 
-      expect(vi.getTimerCount()).toBe(0);
-    });
-
-    it('should continue monitoring when error handling fails', async (): Promise<void> => {
-      const error = new Error('Network error');
-
-      vi.mocked(repository.get)
-        .mockRejectedValue(error);
-
-      onError.mockRejectedValueOnce(
-        new Error('Storage clear failed'),
-      );
-
-      startMonitoring();
-
-      await vi.advanceTimersByTimeAsync(30_000);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(3);
-
-      expect(onError)
-        .toHaveBeenCalledTimes(1);
-
-      // Cleanup failed, so monitoring continues.
-      await vi.advanceTimersByTimeAsync(20_000);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(4);
-
-      expect(onError)
-        .toHaveBeenCalledTimes(2);
-
-      await vi.advanceTimersByTimeAsync(60_000);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(4);
-
-      expect(vi.getTimerCount()).toBe(0);
-    });
-  });
-
-  describe('restart', () => {
-    it('should reset polling state for a new monitoring session', async (): Promise<void> => {
-      const error = new Error('Network error');
-
-      vi.mocked(repository.get)
-        .mockRejectedValue(error);
-
-      startMonitoring();
-
-      await vi.advanceTimersByTimeAsync(30_000);
-
-      expect(onError)
-        .toHaveBeenCalledTimes(1);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(3);
-
-      vi.mocked(repository.get)
-        .mockResolvedValue(
-          createWorkflow('Running'),
-        );
-
-      startMonitoring();
-
-      await vi.advanceTimersByTimeAsync(0);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(4);
-
-      await vi.advanceTimersByTimeAsync(5_000);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(5);
-
-      expect(onError)
-        .toHaveBeenCalledTimes(1);
-    });
-  });
-
-  describe('disposal', () => {
-    it('should stop polling after disposal', async (): Promise<void> => {
-      startMonitoring();
-
-      await vi.advanceTimersByTimeAsync(0);
-
-      monitor.dispose();
-
-      await vi.advanceTimersByTimeAsync(60_000);
-
-      expect(repository.get)
-        .toHaveBeenCalledTimes(1);
-
-      expect(onCompleted)
+      expect(repository.submit)
         .not.toHaveBeenCalled();
-
-      expect(onError)
-        .not.toHaveBeenCalled();
-
-      expect(vi.getTimerCount()).toBe(0);
     });
 
-    it('should ignore responses received after disposal', async (): Promise<void> => {
-      vi.mocked(repository.get)
-        .mockImplementation(
-          () =>
-            new Promise<Workflow>((resolve) => {
-              setTimeout((): void => {
-                resolve(
-                  createWorkflow('Succeeded'),
-                );
-              }, 8_000);
-            }),
-        );
+    it('should not restore monitoring twice', async (): Promise<void> => {
+      await storage.save(EXISTING_WORKFLOW);
 
-      startMonitoring();
+      service.restore();
+      service.restore();
 
-      monitor.dispose();
-
-      await vi.advanceTimersByTimeAsync(60_000);
-
-      expect(repository.get)
+      expect(monitor.start)
         .toHaveBeenCalledTimes(1);
-
-      expect(onCompleted)
-        .not.toHaveBeenCalled();
-
-      expect(onError)
-        .not.toHaveBeenCalled();
-
-      expect(vi.getTimerCount()).toBe(0);
     });
 
-    it('should reject monitoring after disposal', (): void => {
-      monitor.dispose();
+    it('should reject a stored workflow from another namespace', async (): Promise<void> => {
+      await storage.save({
+        name: 'gd-existing-workflow',
+        namespace: 'another-namespace',
+      });
 
       expect(
-        () => startMonitoring(),
-      ).toThrow('Workflow monitor is disposed');
+        () => service.restore(),
+      ).toThrow(
+        'Stored workflow namespace mismatch',
+      );
 
-      expect(repository.get)
+      expect(guard.isLocked()).toBe(false);
+      expect(storage.get()).toBeDefined();
+
+      expect(monitor.start)
         .not.toHaveBeenCalled();
+    });
+
+    it('should release guard when restoration fails', async (): Promise<void> => {
+      await storage.save(EXISTING_WORKFLOW);
+
+      vi.mocked(monitor.start)
+        .mockImplementationOnce((): never => {
+          throw new Error('Monitor start failed');
+        });
+
+      expect(
+        () => service.restore(),
+      ).toThrow('Monitor start failed');
+
+      expect(guard.isLocked()).toBe(false);
+
+      expect(storage.get()).toEqual(
+        EXISTING_WORKFLOW,
+      );
+
+      expect(service.isRunning()).toBe(true);
+    });
+  });
+
+  describe('workflow completion', () => {
+    it.each([
+      'Succeeded',
+      'Failed',
+      'Error',
+    ] as const)(
+      'should release execution after phase %s',
+      async (phase): Promise<void> => {
+        const workflow = await service.run(
+          TEMPLATE_NAME,
+          PARAMETERS,
+        );
+
+        const [, onCompleted] =
+          getMonitoringCall();
+
+        const clearMock = vi.spyOn(
+          storage,
+          'clear',
+        );
+
+        await onCompleted({
+          ...workflow,
+          status: { phase },
+        });
+
+        expect(clearMock)
+          .toHaveBeenCalledTimes(1);
+
+        expectReleased();
+
+        expect(notifyError)
+          .not.toHaveBeenCalled();
+      },
+    );
+
+    it('should preserve execution when completion cleanup fails', async (): Promise<void> => {
+      const workflow = await service.run(
+        TEMPLATE_NAME,
+        PARAMETERS,
+      );
+
+      vi.spyOn(storage, 'clear')
+        .mockRejectedValueOnce(
+          new Error('Storage clear failed'),
+        );
+
+      const [, onCompleted] =
+        getMonitoringCall();
+
+      await expect(
+        onCompleted({
+          ...workflow,
+          status: {
+            phase: 'Succeeded',
+          },
+        }),
+      ).rejects.toThrow(
+        'Storage clear failed',
+      );
+
+      expectLocked();
+    });
+  });
+
+  describe('monitoring failure', () => {
+    it.each([
+      new ArgoRequestError(
+        404,
+        'Not Found',
+      ),
+      new ArgoRequestError(
+        503,
+        'Service Unavailable',
+      ),
+      new Error('Network error'),
+    ])(
+      'should release execution and notify after retry exhaustion: %s',
+      async (error): Promise<void> => {
+        await service.run(
+          TEMPLATE_NAME,
+          PARAMETERS,
+        );
+
+        const [, , onError] =
+          getMonitoringCall();
+
+        const clearMock = vi.spyOn(
+          storage,
+          'clear',
+        );
+
+        await onError(error);
+
+        expect(clearMock)
+          .toHaveBeenCalledTimes(1);
+
+        expectReleased();
+
+        expect(notifyError)
+          .toHaveBeenCalledTimes(1);
+
+        expect(notifyError)
+          .toHaveBeenCalledWith(
+            `Workflow monitoring stopped: ${error.message}`,
+          );
+      },
+    );
+
+    it('should release restored execution after retry exhaustion', async (): Promise<void> => {
+      await storage.save(EXISTING_WORKFLOW);
+
+      service.restore();
+
+      const [, , onError] =
+        getMonitoringCall();
+
+      await onError(
+        new Error('Network error'),
+      );
+
+      expectReleased();
+
+      expect(notifyError)
+        .toHaveBeenCalledTimes(1);
+
+      expect(repository.submit)
+        .not.toHaveBeenCalled();
+    });
+
+    it('should preserve execution when failure cleanup fails and release on retry', async (): Promise<void> => {
+      await service.run(
+        TEMPLATE_NAME,
+        PARAMETERS,
+      );
+
+      const [, , onError] =
+        getMonitoringCall();
+
+      const error = new Error('Network error');
+
+      vi.spyOn(storage, 'clear')
+        .mockRejectedValueOnce(
+          new Error('Storage clear failed'),
+        );
+
+      await expect(
+        onError(error),
+      ).rejects.toThrow(
+        'Storage clear failed',
+      );
+
+      expectLocked();
+
+      expect(notifyError)
+        .not.toHaveBeenCalled();
+
+      await onError(error);
+
+      expectReleased();
+
+      expect(notifyError)
+        .toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('isRunning', () => {
+    it('should return false without active execution', (): void => {
+      expect(service.isRunning()).toBe(false);
+    });
+
+    it('should return true when the guard is locked', (): void => {
+      guard.tryAcquire();
+
+      expect(service.isRunning()).toBe(true);
+    });
+
+    it('should return true when a workflow is stored', async (): Promise<void> => {
+      await storage.save(EXISTING_WORKFLOW);
+
+      expect(guard.isLocked()).toBe(false);
+      expect(service.isRunning()).toBe(true);
     });
   });
 });
