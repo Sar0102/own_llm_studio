@@ -1,171 +1,224 @@
 
-import { randomUUID } from 'node:crypto';
+import type { Disposable } from 'vscode';
 
 import { getLogger } from '../../../utils/logger';
-import { ArgoRequestError } from '../../argo-request-error';
 import type { WorkflowRepository } from '../repositories/workflow-repository';
-import type { WorkflowExecutionGuard } from '../workflow-execution-guard';
-import type { WorkflowExecutionStorage } from '../workflow-execution-storage';
+import { isTerminalPhase } from '../workflow-status';
 import type {
   ActiveWorkflow,
   Workflow,
 } from '../workflow.types';
-import type { WorkflowMonitor } from './workflow-monitor';
 
-const logger = getLogger('argo:workflow-service');
+const logger = getLogger('argo:workflow-monitor');
 
-export class WorkflowService {
+const POLLING_INTERVAL_MS = 5_000;
+const MAX_POLLING_INTERVAL_MS = 30_000;
+const BACKOFF_MULTIPLIER = 2;
+const MAX_FAILED_ATTEMPTS = 3;
+
+type WorkflowCompletedHandler = (
+  workflow: Workflow,
+) => Promise<void>;
+
+type WorkflowErrorHandler = (
+  error: Error,
+) => Promise<void>;
+
+export class WorkflowMonitor implements Disposable {
+  private timer?: ReturnType<typeof setTimeout>;
+  private activeWorkflow?: ActiveWorkflow;
+  private disposed = false;
+
+  private pollingIntervalMs = POLLING_INTERVAL_MS;
+  private failedAttempts = 0;
+
   /**
-   * Creates a workflow service.
+   * Creates a workflow monitor.
    *
    * @param repository - Workflow repository.
-   * @param guard - Workflow execution guard.
-   * @param storage - Active workflow storage.
-   * @param namespace - Argo namespace.
-   * @param monitor - Workflow status monitor.
    */
   constructor(
     private readonly repository: WorkflowRepository,
-    private readonly guard: WorkflowExecutionGuard,
-    private readonly storage: WorkflowExecutionStorage,
-    private readonly namespace: string,
-    private readonly monitor: WorkflowMonitor,
   ) {}
 
   /**
-   * Starts a workflow and initiates status monitoring.
+   * Starts monitoring an active workflow.
    *
-   * @param templateName - Selected workflow template name.
-   * @param parameters - Validated workflow parameters.
-   * @returns Created workflow.
-   * @throws Error when execution is locked or submission fails.
+   * @param workflow - Active workflow metadata.
+   * @param onCompleted - Workflow completion handler.
+   * @param onError - Monitoring failure handler.
+   * @returns Nothing.
+   * @throws Error when monitoring cannot be started.
    */
-  async run(
-    templateName: string,
-    parameters: Readonly<Record<string, string>>,
-  ): Promise<Workflow> {
-    if (this.storage.get() || !this.guard.tryAcquire()) {
-      throw new Error('Another workflow is already active');
+  start(
+    workflow: ActiveWorkflow,
+    onCompleted: WorkflowCompletedHandler,
+    onError: WorkflowErrorHandler,
+  ): void {
+    if (this.disposed) {
+      throw new Error('Workflow monitor is disposed');
     }
 
-    const activeWorkflow: ActiveWorkflow = {
-      name: `gd-${randomUUID()}`,
-      namespace: this.namespace,
-    };
-
-    try {
-      await this.storage.save(activeWorkflow);
-    } catch (error: unknown) {
-      this.guard.release();
-
-      throw error;
-    }
-
-    let shouldMonitor = true;
-
-    try {
-      return await this.repository.submit(
-        templateName,
-        parameters,
-        activeWorkflow.name,
-      );
-    } catch (error: unknown) {
-      if (this.isSubmissionRejected(error)) {
-        shouldMonitor = false;
-
-        await this.storage.clear();
-        this.guard.release();
+    if (this.activeWorkflow) {
+      if (
+        this.activeWorkflow.name === workflow.name &&
+        this.activeWorkflow.namespace === workflow.namespace
+      ) {
+        return;
       }
 
-      throw error;
-    } finally {
-      if (shouldMonitor) {
+      throw new Error(
+        'Another workflow is being monitored',
+      );
+    }
+
+    this.activeWorkflow = workflow;
+
+    void this.poll(onCompleted, onError);
+  }
+
+  /**
+   * Retrieves and processes the current workflow status.
+   *
+   * @param onCompleted - Workflow completion handler.
+   * @param onError - Monitoring failure handler.
+   * @returns Promise resolved after status processing.
+   */
+  private async poll(
+    onCompleted: WorkflowCompletedHandler,
+    onError: WorkflowErrorHandler,
+  ): Promise<void> {
+    const activeWorkflow = this.activeWorkflow;
+
+    if (!activeWorkflow) {
+      return;
+    }
+
+    try {
+      const workflow = await this.repository.get(
+        activeWorkflow.name,
+      );
+
+      if (this.activeWorkflow !== activeWorkflow) {
+        return;
+      }
+
+      this.failedAttempts = 0;
+      this.pollingIntervalMs = POLLING_INTERVAL_MS;
+
+      if (isTerminalPhase(workflow.status?.phase)) {
         try {
-          this.startMonitoring(activeWorkflow);
+          await onCompleted(workflow);
+
+          if (this.activeWorkflow === activeWorkflow) {
+            this.stop();
+          }
         } catch {
-          logger.error('Failed to start workflow monitoring', {
+          logger.error(
+            'Workflow completion handling failed',
+            {
+              workflowName: activeWorkflow.name,
+            },
+          );
+        }
+      }
+    } catch (error: unknown) {
+      if (this.activeWorkflow !== activeWorkflow) {
+        return;
+      }
+
+      this.failedAttempts++;
+
+      if (this.failedAttempts >= MAX_FAILED_ATTEMPTS) {
+        const monitoringError =
+          error instanceof Error
+            ? error
+            : new Error('Unknown workflow monitoring error');
+
+        logger.error(
+          'Workflow monitoring retry limit reached',
+          {
+            workflowName: activeWorkflow.name,
+            failedAttempts: this.failedAttempts,
+          },
+        );
+
+        try {
+          await onError(monitoringError);
+
+          if (this.activeWorkflow === activeWorkflow) {
+            this.stop();
+          }
+        } catch {
+          logger.error('Workflow cleanup failed', {
             workflowName: activeWorkflow.name,
           });
         }
+
+        return;
+      }
+
+      this.pollingIntervalMs = Math.min(
+        this.pollingIntervalMs * BACKOFF_MULTIPLIER,
+        MAX_POLLING_INTERVAL_MS,
+      );
+
+      logger.warn('Workflow status request failed', {
+        workflowName: activeWorkflow.name,
+        failedAttempts: this.failedAttempts,
+        maxAttempts: MAX_FAILED_ATTEMPTS,
+        retryDelayMs: this.pollingIntervalMs,
+      });
+    } finally {
+      if (this.activeWorkflow === activeWorkflow) {
+        this.scheduleNextPoll(onCompleted, onError);
       }
     }
   }
 
   /**
-   * Restores monitoring of a previously active workflow.
+   * Schedules the next workflow status request.
    *
-   * @returns Nothing.
-   * @throws Error when monitoring cannot be restored.
-   */
-  restore(): void {
-    const workflow = this.storage.get();
-
-    if (!workflow) {
-      return;
-    }
-
-    if (workflow.namespace !== this.namespace) {
-      throw new Error('Stored workflow namespace mismatch');
-    }
-
-    if (!this.guard.tryAcquire()) {
-      return;
-    }
-
-    try {
-      this.startMonitoring(workflow);
-    } catch (error: unknown) {
-      this.guard.release();
-
-      throw error;
-    }
-  }
-
-  /**
-   * Checks whether a workflow execution is active.
-   *
-   * @returns True when workflow execution is blocked.
-   */
-  isRunning(): boolean {
-    return (
-      this.guard.isLocked() ||
-      this.storage.get() !== undefined
-    );
-  }
-
-  /**
-   * Starts monitoring the active workflow.
-   *
-   * @param workflow - Active workflow metadata.
+   * @param onCompleted - Workflow completion handler.
+   * @param onError - Monitoring failure handler.
    * @returns Nothing.
    */
-  private startMonitoring(
-    workflow: ActiveWorkflow,
+  private scheduleNextPoll(
+    onCompleted: WorkflowCompletedHandler,
+    onError: WorkflowErrorHandler,
   ): void {
-    this.monitor.start(
-      workflow,
-      async (): Promise<void> => {
-        await this.storage.clear();
-        this.guard.release();
-      },
-    );
+    this.timer = setTimeout((): void => {
+      this.timer = undefined;
+
+      void this.poll(onCompleted, onError);
+    }, this.pollingIntervalMs);
   }
 
   /**
-   * Checks whether workflow submission was explicitly rejected.
+   * Stops monitoring and resets polling state.
    *
-   * @param error - Workflow submission error.
-   * @returns True when submission was explicitly rejected.
+   * @returns Nothing.
    */
-  private isSubmissionRejected(
-    error: unknown,
-  ): boolean {
-    return (
-      error instanceof ArgoRequestError &&
-      (
-        error.statusCode === 401 ||
-        error.statusCode === 403
-      )
-    );
+  private stop(): void {
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+
+      this.timer = undefined;
+    }
+
+    this.activeWorkflow = undefined;
+    this.pollingIntervalMs = POLLING_INTERVAL_MS;
+    this.failedAttempts = 0;
+  }
+
+  /**
+   * Disposes the monitor and releases its resources.
+   *
+   * @returns Nothing.
+   */
+  dispose(): void {
+    this.disposed = true;
+
+    this.stop();
   }
 }
