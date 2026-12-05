@@ -1,134 +1,300 @@
 
-(() => {
-  const vscode = acquireVsCodeApi();
+describe('execution state', () => {
+  it('should return initial execution state', (): void => {
+    expect(service.getState()).toEqual({
+      isRunning: false,
+    });
+  });
 
-  const form = document.querySelector('form');
+  it('should publish locked state before submission', async (): Promise<void> => {
+    const listener = vi.fn<
+      (state: WorkflowExecutionState) => void
+    >();
 
-  if (!form) {
-    return;
-  }
+    service.onStateChanged(listener);
 
-  const submitButton = form.querySelector(
-    'button[type="submit"]',
-  );
+    await service.run(TEMPLATE_NAME, PARAMETERS);
 
-  const workflowStatus = document.getElementById(
-    'workflow-status',
-  );
+    expect(listener).toHaveBeenNthCalledWith(1, {
+      isRunning: true,
+    });
+  });
 
-  const workflowPhase = document.getElementById(
-    'workflow-phase',
-  );
+  it('should store and publish submitted workflow', async (): Promise<void> => {
+    const listener = vi.fn<
+      (state: WorkflowExecutionState) => void
+    >();
 
-  const workflowError = document.getElementById(
-    'workflow-error',
-  );
+    service.onStateChanged(listener);
 
-  let submitting = false;
-
-  /**
-   * Renders the current workflow execution state.
-   *
-   * @param {Object} state - Current execution state.
-   * @param {boolean} state.isRunning - Execution lock.
-   * @param {Object} [state.workflow] - Workflow data.
-   * @param {string} [state.workflow.phase] - Workflow phase.
-   * @param {string} [state.error] - Execution error.
-   * @returns {void}
-   */
-  function renderState(state) {
-    if (submitButton) {
-      submitButton.disabled =
-        submitting || state.isRunning;
-    }
-
-    const phase = state.workflow?.phase ?? '';
-
-    if (workflowStatus && workflowPhase) {
-      workflowStatus.hidden =
-        !state.isRunning && !state.workflow;
-
-      workflowPhase.textContent =
-        phase ||
-        (state.isRunning
-          ? 'Waiting for status...'
-          : 'Unknown');
-
-      workflowPhase.dataset.phase = phase;
-    }
-
-    if (workflowError) {
-      workflowError.textContent = state.error ?? '';
-      workflowError.hidden = !state.error;
-    }
-  }
-
-  /**
-   * Handles workflow form submission.
-   *
-   * @param {SubmitEvent} event - Form submission event.
-   * @returns {void}
-   */
-  function handleSubmit(event) {
-    event.preventDefault();
-
-    if (
-      submitting ||
-      submitButton?.disabled ||
-      !form.reportValidity()
-    ) {
-      return;
-    }
-
-    const parameters = Object.fromEntries(
-      new FormData(form),
+    const workflow = await service.run(
+      TEMPLATE_NAME,
+      PARAMETERS,
     );
 
-    submitting = true;
+    const expectedState: WorkflowExecutionState = {
+      isRunning: true,
+      workflow,
+    };
 
-    if (submitButton) {
-      submitButton.disabled = true;
-    }
+    expect(service.getState()).toEqual(expectedState);
 
-    vscode.postMessage({
-      type: 'submit',
-      formId: form.dataset.formId,
-      parameters,
-    });
-  }
-
-  /**
-   * Handles state updates received from the extension.
-   *
-   * @param {MessageEvent} event - Extension message.
-   * @returns {void}
-   */
-  function handleMessage(event) {
-    const message = event.data;
-
-    if (
-      message?.type !== 'stateChanged' ||
-      message.formId !== form.dataset.formId ||
-      typeof message.state?.isRunning !== 'boolean'
-    ) {
-      return;
-    }
-
-    if (message.submissionFinished === true) {
-      submitting = false;
-    }
-
-    renderState(message.state);
-  }
-
-  form.addEventListener('submit', handleSubmit);
-
-  window.addEventListener('message', handleMessage);
-
-  renderState({ isRunning: true });
-
-  vscode.postMessage({
-    type: 'ready',
-    formId: form.dataset.formId,
+    expect(listener)
+      .toHaveBeenLastCalledWith(expectedState);
   });
-})();
+
+  it('should publish updated workflow state', async (): Promise<void> => {
+    const workflow = await service.run(
+      TEMPLATE_NAME,
+      PARAMETERS,
+    );
+
+    const listener = vi.fn<
+      (state: WorkflowExecutionState) => void
+    >();
+
+    service.onStateChanged(listener);
+
+    const updatedWorkflow: Workflow = {
+      ...workflow,
+      status: {
+        phase: 'Running',
+      },
+    };
+
+    const { onUpdated } = getMonitoringHandlers();
+
+    if (!onUpdated) {
+      throw new Error('Update handler is not registered');
+    }
+
+    onUpdated(updatedWorkflow);
+
+    const expectedState: WorkflowExecutionState = {
+      isRunning: true,
+      workflow: updatedWorkflow,
+    };
+
+    expect(service.getState()).toEqual(expectedState);
+
+    expect(listener)
+      .toHaveBeenLastCalledWith(expectedState);
+  });
+
+  it.each([
+    'Succeeded',
+    'Failed',
+    'Error',
+  ] as const)(
+    'should publish released state after phase %s',
+    async (phase): Promise<void> => {
+      const workflow = await service.run(
+        TEMPLATE_NAME,
+        PARAMETERS,
+      );
+
+      const listener = vi.fn<
+        (state: WorkflowExecutionState) => void
+      >();
+
+      service.onStateChanged(listener);
+
+      const completedWorkflow: Workflow = {
+        ...workflow,
+        status: { phase },
+      };
+
+      const { onCompleted } = getMonitoringHandlers();
+
+      await onCompleted(completedWorkflow);
+
+      const expectedState: WorkflowExecutionState = {
+        isRunning: false,
+        workflow: completedWorkflow,
+      };
+
+      expect(service.getState()).toEqual(expectedState);
+
+      expect(listener)
+        .toHaveBeenLastCalledWith(expectedState);
+
+      expectReleased();
+    },
+  );
+
+  it('should publish monitoring error and release execution', async (): Promise<void> => {
+    const workflow = await service.run(
+      TEMPLATE_NAME,
+      PARAMETERS,
+    );
+
+    const listener = vi.fn<
+      (state: WorkflowExecutionState) => void
+    >();
+
+    service.onStateChanged(listener);
+
+    const { onError } = getMonitoringHandlers();
+
+    await onError(new Error('Network error'));
+
+    const expectedState: WorkflowExecutionState = {
+      isRunning: false,
+      workflow,
+      error: 'Workflow monitoring stopped: Network error',
+    };
+
+    expect(service.getState()).toEqual(expectedState);
+
+    expect(listener)
+      .toHaveBeenLastCalledWith(expectedState);
+
+    expectReleased();
+  });
+
+  it('should preserve locked state when cleanup fails', async (): Promise<void> => {
+    await service.run(TEMPLATE_NAME, PARAMETERS);
+
+    vi.spyOn(storage, 'clear')
+      .mockRejectedValueOnce(
+        new Error('Storage clear failed'),
+      );
+
+    const { onError } = getMonitoringHandlers();
+
+    await expect(
+      onError(new Error('Network error')),
+    ).rejects.toThrow('Storage clear failed');
+
+    expect(service.getState()).toMatchObject({
+      isRunning: true,
+      error: 'Workflow monitoring stopped: Network error',
+    });
+
+    expectLocked();
+  });
+
+  it('should reset previous state before a new execution', async (): Promise<void> => {
+    await service.run(TEMPLATE_NAME, PARAMETERS);
+
+    const { onError } = getMonitoringHandlers();
+
+    await onError(new Error('Network error'));
+
+    const listener = vi.fn<
+      (state: WorkflowExecutionState) => void
+    >();
+
+    service.onStateChanged(listener);
+
+    await service.run(TEMPLATE_NAME, PARAMETERS);
+
+    expect(listener).toHaveBeenNthCalledWith(1, {
+      isRunning: true,
+    });
+
+    expect(service.getState().error).toBeUndefined();
+  });
+
+  it('should publish locked state during restoration', async (): Promise<void> => {
+    await storage.save(EXISTING_WORKFLOW);
+
+    const listener = vi.fn<
+      (state: WorkflowExecutionState) => void
+    >();
+
+    service.onStateChanged(listener);
+
+    service.restore();
+
+    expect(service.getState()).toEqual({
+      isRunning: true,
+    });
+
+    expect(listener).toHaveBeenLastCalledWith({
+      isRunning: true,
+    });
+  });
+});
+
+
+
+
+
+
+describe('workflow updates', () => {
+  it('should publish every successful update', async (): Promise<void> => {
+    const pending = createWorkflow('Pending');
+    const running = createWorkflow('Running');
+
+    vi.mocked(repository.get)
+      .mockResolvedValueOnce(pending)
+      .mockResolvedValueOnce(running);
+
+    startMonitoring();
+
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(onUpdated).toHaveBeenCalledTimes(1);
+    expect(onUpdated).toHaveBeenCalledWith(pending);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(onUpdated).toHaveBeenCalledTimes(2);
+    expect(onUpdated).toHaveBeenLastCalledWith(running);
+  });
+
+  it('should publish terminal workflow state', async (): Promise<void> => {
+    const workflow = createWorkflow('Succeeded');
+
+    vi.mocked(repository.get)
+      .mockResolvedValue(workflow);
+
+    startMonitoring();
+
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(onUpdated).toHaveBeenCalledWith(workflow);
+    expect(onCompleted).toHaveBeenCalledWith(workflow);
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('should not publish updates after request failure', async (): Promise<void> => {
+    vi.mocked(repository.get)
+      .mockRejectedValue(new Error('Network error'));
+
+    startMonitoring();
+
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(onUpdated).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it('should continue monitoring when update handler fails', async (): Promise<void> => {
+    onUpdated.mockImplementationOnce((): never => {
+      throw new Error('Update handler failed');
+    });
+
+    startMonitoring();
+
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(repository.get).toHaveBeenCalledTimes(2);
+    expect(onUpdated).toHaveBeenCalledTimes(2);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('should not publish updates after disposal', async (): Promise<void> => {
+    startMonitoring();
+
+    monitor.dispose();
+
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(onUpdated).not.toHaveBeenCalled();
+    expect(onCompleted).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+});
