@@ -1,373 +1,315 @@
 
-import { randomUUID } from 'node:crypto';
-import { EventEmitter, type Disposable } from 'vscode';
+import type { Disposable } from 'vscode';
 
 import { getLogger } from '../../../utils/logger';
-import { ArgoRequestError } from '../../argo-request-error';
 
 import type { WorkflowRepository } from '../repositories/workflow-repository';
-import type { WorkflowExecutionGuard } from '../workflow-execution-guard';
-import type { WorkflowExecutionStorage } from '../workflow-execution-storage';
+import { isTerminalPhase } from '../workflow-status';
 
 import type {
   ActiveWorkflow,
   Workflow,
-  WorkflowExecutionState,
 } from '../workflow.types';
 
-import type { WorkflowMonitor } from './workflow-monitor';
+const logger = getLogger('argo:workflow-monitor');
 
-const logger = getLogger('argo:workflow-service');
+const POLLING_INTERVAL_MS = 5_000;
+const MAX_POLLING_INTERVAL_MS = 30_000;
+const BACKOFF_MULTIPLIER = 2;
+const MAX_FAILED_ATTEMPTS = 3;
 
-const SUBMISSION_REJECTED_STATUS_CODES: ReadonlySet<number> =
-  new Set([400, 401, 403, 422, 428]);
+export interface WorkflowMonitorHandlers {
+  readonly onUpdated?: (workflow: Workflow) => void;
+  readonly onCompleted: (workflow: Workflow) => Promise<void>;
+  readonly onError: (error: Error) => Promise<void>;
+}
 
-export class WorkflowService implements Disposable {
-  private readonly stateEmitter =
-    new EventEmitter<WorkflowExecutionState>();
+interface MonitoringSession {
+  readonly workflow: ActiveWorkflow;
+  readonly handlers: WorkflowMonitorHandlers;
+}
 
-  readonly onStateChanged = this.stateEmitter.event;
+export class WorkflowMonitor implements Disposable {
+  private session?: MonitoringSession;
+  private timer?: ReturnType<typeof setTimeout>;
+  private disposed = false;
 
-  private currentWorkflow: Workflow | undefined;
-  private lastError: string | undefined;
+  private failedAttempts = 0;
+  private pollingIntervalMs = POLLING_INTERVAL_MS;
 
   /**
-   * Creates a workflow execution service.
+   * Creates a workflow monitor.
    *
    * @param repository - Workflow repository.
-   * @param guard - Workflow execution guard.
-   * @param storage - Active workflow storage.
-   * @param namespace - Argo namespace.
-   * @param monitor - Workflow status monitor.
-   * @param notifyError - User error notification handler.
    */
   constructor(
     private readonly repository: WorkflowRepository,
-    private readonly guard: WorkflowExecutionGuard,
-    private readonly storage: WorkflowExecutionStorage,
-    private readonly namespace: string,
-    private readonly monitor: WorkflowMonitor,
-    private readonly notifyError: (message: string) => void,
   ) {}
 
   /**
-   * Submits a workflow and starts monitoring.
+   * Starts workflow monitoring.
    *
-   * @param templateName - Workflow template name.
-   * @param parameters - Workflow input parameters.
-   * @returns Submitted workflow.
-   * @throws Error when workflow submission fails.
+   * @param workflow - Active workflow metadata.
+   * @param handlers - Monitoring event handlers.
+   * @returns Nothing.
+   * @throws Error when monitoring cannot be started.
    */
-  async run(
-    templateName: string,
-    parameters: Readonly<Record<string, string>>,
-  ): Promise<Workflow> {
-    if (this.storage.get() || !this.guard.tryAcquire()) {
-      throw new Error('Another workflow is already active');
+  start(
+    workflow: ActiveWorkflow,
+    handlers: WorkflowMonitorHandlers,
+  ): void {
+    if (this.disposed) {
+      throw new Error('Workflow monitor is disposed');
     }
 
-    this.currentWorkflow = undefined;
-    this.lastError = undefined;
+    if (this.session) {
+      if (this.isSameWorkflow(workflow)) {
+        return;
+      }
 
-    this.publishState();
+      throw new Error(
+        'Another workflow is being monitored',
+      );
+    }
 
-    const activeWorkflow: ActiveWorkflow = {
-      name: `gd-${randomUUID()}`,
-      namespace: this.namespace,
+    const session: MonitoringSession = {
+      workflow,
+      handlers,
     };
 
-    await this.saveExecution(activeWorkflow);
+    this.session = session;
 
+    void this.poll(session);
+  }
+
+  /**
+   * Executes a polling iteration and schedules the next one.
+   *
+   * @param session - Current monitoring session.
+   * @returns Promise resolved after polling.
+   */
+  private async poll(
+    session: MonitoringSession,
+  ): Promise<void> {
+    if (this.session !== session) {
+      return;
+    }
+
+    try {
+      await this.fetchWorkflowStatus(session);
+    } finally {
+      if (this.session === session) {
+        this.scheduleNextPoll(session);
+      }
+    }
+  }
+
+  /**
+   * Retrieves and processes workflow status.
+   *
+   * @param session - Current monitoring session.
+   * @returns Promise resolved after status processing.
+   */
+  private async fetchWorkflowStatus(
+    session: MonitoringSession,
+  ): Promise<void> {
     let workflow: Workflow;
 
     try {
-      workflow = await this.repository.submit(
-        templateName,
-        parameters,
-        activeWorkflow.name,
+      workflow = await this.repository.get(
+        session.workflow.name,
       );
     } catch (error: unknown) {
-      await this.handleSubmissionError(
-        activeWorkflow,
-        error,
-      );
+      await this.handleRequestError(session, error);
 
-      throw error;
-    }
-
-    this.currentWorkflow = workflow;
-    this.publishState();
-
-    this.startMonitoringSafely(activeWorkflow);
-
-    return workflow;
-  }
-
-  /**
-   * Restores monitoring for a previously active workflow.
-   *
-   * @returns Nothing.
-   * @throws Error when stored workflow restoration fails.
-   */
-  restore(): void {
-    const workflow = this.storage.get();
-
-    if (!workflow) {
       return;
     }
 
-    if (workflow.namespace !== this.namespace) {
-      throw new Error('Stored workflow namespace mismatch');
-    }
-
-    if (!this.guard.tryAcquire()) {
+    if (this.session !== session) {
       return;
     }
 
-    this.currentWorkflow = undefined;
-    this.lastError = undefined;
+    this.resetRetryState();
+    this.notifyUpdated(session, workflow);
 
-    this.publishState();
-
-    try {
-      this.startMonitoring(workflow);
-    } catch (error: unknown) {
-      this.guard.release();
-
-      this.lastError = this.getErrorMessage(error);
-      this.publishState();
-
-      throw error;
+    if (
+      this.session === session &&
+      isTerminalPhase(workflow.status?.phase)
+    ) {
+      await this.finishMonitoring(
+        session,
+        () => session.handlers.onCompleted(workflow),
+      );
     }
   }
 
   /**
-   * Checks whether workflow execution is locked.
+   * Handles a failed workflow status request.
    *
-   * @returns True when an active execution exists.
+   * @param session - Current monitoring session.
+   * @param error - Request error.
+   * @returns Promise resolved after error processing.
    */
-  isRunning(): boolean {
-    return (
-      this.guard.isLocked() ||
-      this.storage.get() !== undefined
-    );
-  }
-
-  /**
-   * Returns the current execution state.
-   *
-   * @returns Current workflow execution snapshot.
-   */
-  getState(): WorkflowExecutionState {
-    return {
-      isRunning: this.isRunning(),
-      ...(this.currentWorkflow !== undefined
-        ? { workflow: this.currentWorkflow }
-        : {}),
-      ...(this.lastError !== undefined
-        ? { error: this.lastError }
-        : {}),
-    };
-  }
-
-  /**
-   * Saves active execution before workflow submission.
-   *
-   * @param workflow - Active workflow metadata.
-   * @returns Promise resolved after saving.
-   * @throws Error when storage update fails.
-   */
-  private async saveExecution(
-    workflow: ActiveWorkflow,
+  private async handleRequestError(
+    session: MonitoringSession,
+    error: unknown,
   ): Promise<void> {
-    try {
-      await this.storage.save(workflow);
-    } catch (error: unknown) {
-      this.guard.release();
-
-      this.lastError = this.getErrorMessage(error);
-      this.publishState();
-
-      throw error;
+    if (this.session !== session) {
+      return;
     }
+
+    this.failedAttempts++;
+
+    if (this.failedAttempts >= MAX_FAILED_ATTEMPTS) {
+      const monitoringError =
+        error instanceof Error
+          ? error
+          : new Error('Unknown workflow monitoring error');
+
+      logger.error('Workflow monitoring retry limit reached', {
+        workflowName: session.workflow.name,
+        failedAttempts: this.failedAttempts,
+      });
+
+      await this.finishMonitoring(
+        session,
+        () => session.handlers.onError(monitoringError),
+      );
+
+      return;
+    }
+
+    this.increasePollingInterval();
+
+    logger.warn('Workflow status request failed', {
+      workflowName: session.workflow.name,
+      failedAttempts: this.failedAttempts,
+      maxAttempts: MAX_FAILED_ATTEMPTS,
+      retryDelayMs: this.pollingIntervalMs,
+    });
   }
 
   /**
-   * Starts workflow status monitoring.
+   * Notifies the subscriber about a workflow update.
    *
-   * @param workflow - Active workflow metadata.
+   * @param session - Current monitoring session.
+   * @param workflow - Updated workflow data.
    * @returns Nothing.
    */
-  private startMonitoring(
-    workflow: ActiveWorkflow,
-  ): void {
-    this.monitor.start(
-      workflow,
-      (updated) => this.handleWorkflowCompleted(updated),
-      (error) => this.handleMonitoringError(error),
-      (updated) => this.handleWorkflowUpdated(updated),
-    );
-  }
-
-  /**
-   * Starts monitoring without losing active execution
-   * state when the monitor cannot be started.
-   *
-   * @param workflow - Active workflow metadata.
-   * @returns Nothing.
-   */
-  private startMonitoringSafely(
-    workflow: ActiveWorkflow,
+  private notifyUpdated(
+    session: MonitoringSession,
+    workflow: Workflow,
   ): void {
     try {
-      this.startMonitoring(workflow);
-    } catch (error: unknown) {
-      this.lastError = this.getErrorMessage(error);
-      this.publishState();
-
-      logger.error('Failed to start workflow monitoring', {
-        workflowName: workflow.name,
+      session.handlers.onUpdated?.(workflow);
+    } catch {
+      logger.error('Workflow update handling failed', {
+        workflowName: session.workflow.name,
       });
     }
   }
 
   /**
-   * Handles a successfully retrieved workflow state.
+   * Executes the final handler and stops monitoring.
    *
-   * @param workflow - Updated workflow data.
+   * @param session - Current monitoring session.
+   * @param handler - Completion or error handler.
+   * @returns Promise resolved after finalization.
+   */
+  private async finishMonitoring(
+    session: MonitoringSession,
+    handler: () => Promise<void>,
+  ): Promise<void> {
+    try {
+      await handler();
+
+      if (this.session === session) {
+        this.stop();
+      }
+    } catch {
+      logger.error('Workflow finalization failed', {
+        workflowName: session.workflow.name,
+      });
+    }
+  }
+
+  /**
+   * Schedules the next polling iteration.
+   *
+   * @param session - Current monitoring session.
    * @returns Nothing.
    */
-  private handleWorkflowUpdated(
-    workflow: Workflow,
+  private scheduleNextPoll(
+    session: MonitoringSession,
   ): void {
-    this.currentWorkflow = workflow;
-    this.lastError = undefined;
+    this.timer = setTimeout((): void => {
+      this.timer = undefined;
 
-    this.publishState();
+      void this.poll(session);
+    }, this.pollingIntervalMs);
   }
 
   /**
-   * Handles workflow completion.
+   * Increases the polling interval using exponential backoff.
    *
-   * @param workflow - Completed workflow data.
-   * @returns Promise resolved after execution release.
+   * @returns Nothing.
    */
-  private async handleWorkflowCompleted(
-    workflow: Workflow,
-  ): Promise<void> {
-    this.currentWorkflow = workflow;
-    this.lastError = undefined;
-
-    await this.releaseExecution();
-  }
-
-  /**
-   * Handles monitoring retry exhaustion.
-   *
-   * @param error - Last monitoring error.
-   * @returns Promise resolved after execution release.
-   */
-  private async handleMonitoringError(
-    error: Error,
-  ): Promise<void> {
-    this.lastError =
-      `Workflow monitoring stopped: ${error.message}`;
-
-    await this.releaseExecution();
-
-    try {
-      this.notifyError(this.lastError);
-    } catch {
-      logger.error('Failed to display workflow notification');
-    }
-  }
-
-  /**
-   * Handles workflow submission errors.
-   *
-   * @param workflow - Active workflow metadata.
-   * @param error - Submission error.
-   * @returns Promise resolved after error handling.
-   */
-  private async handleSubmissionError(
-    workflow: ActiveWorkflow,
-    error: unknown,
-  ): Promise<void> {
-    this.lastError = this.getErrorMessage(error);
-
-    if (this.isSubmissionRejected(error)) {
-      await this.releaseExecution();
-
-      return;
-    }
-
-    this.publishState();
-    this.startMonitoringSafely(workflow);
-  }
-
-  /**
-   * Determines whether workflow submission was rejected.
-   *
-   * @param error - Submission error.
-   * @returns True for a confirmed submission rejection.
-   */
-  private isSubmissionRejected(
-    error: unknown,
-  ): boolean {
-    return (
-      error instanceof ArgoRequestError &&
-      SUBMISSION_REJECTED_STATUS_CODES.has(
-        error.statusCode,
-      )
+  private increasePollingInterval(): void {
+    this.pollingIntervalMs = Math.min(
+      this.pollingIntervalMs * BACKOFF_MULTIPLIER,
+      MAX_POLLING_INTERVAL_MS,
     );
   }
 
   /**
-   * Clears stored execution and releases the guard.
-   *
-   * @returns Promise resolved after execution release.
-   * @throws Error when storage cleanup fails.
-   */
-  private async releaseExecution(): Promise<void> {
-    try {
-      await this.storage.clear();
-
-      this.guard.release();
-    } finally {
-      this.publishState();
-    }
-  }
-
-  /**
-   * Publishes the current execution state.
+   * Resets the retry counter and polling interval.
    *
    * @returns Nothing.
    */
-  private publishState(): void {
-    this.stateEmitter.fire(this.getState());
+  private resetRetryState(): void {
+    this.failedAttempts = 0;
+    this.pollingIntervalMs = POLLING_INTERVAL_MS;
   }
 
   /**
-   * Extracts a readable error message.
+   * Checks whether the workflow is already monitored.
    *
-   * @param error - Unknown error value.
-   * @returns Error message.
+   * @param workflow - Workflow metadata.
+   * @returns True when the same workflow is monitored.
    */
-  private getErrorMessage(error: unknown): string {
-    return error instanceof Error
-      ? error.message
-      : 'Unknown workflow execution error';
+  private isSameWorkflow(
+    workflow: ActiveWorkflow,
+  ): boolean {
+    return (
+      this.session?.workflow.name === workflow.name &&
+      this.session?.workflow.namespace === workflow.namespace
+    );
   }
 
   /**
-   * Disposes workflow service resources.
+   * Stops monitoring and resets internal state.
+   *
+   * @returns Nothing.
+   */
+  private stop(): void {
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+
+      this.timer = undefined;
+    }
+
+    this.session = undefined;
+    this.resetRetryState();
+  }
+
+  /**
+   * Disposes monitoring resources.
    *
    * @returns Nothing.
    */
   dispose(): void {
-    this.stateEmitter.dispose();
+    this.disposed = true;
 
-    this.currentWorkflow = undefined;
-    this.lastError = undefined;
+    this.stop();
   }
 }
